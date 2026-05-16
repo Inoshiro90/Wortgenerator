@@ -12,16 +12,45 @@
 
 import { isWordPhonologicallyValid, isValidWordBoundaries } from './filters.js';
 
-
 /* ─────────────────────────────────────────────────────────
-   Sampling Helpers
+   Weighted length sampling from v4 nameLengths
    ───────────────────────────────────────────────────────── */
 
 /**
- * Picks an item from an array using frequency-weighted random selection.
- * Items not in `freq` get weight 1.
+ * Samples a syllable count from the model's nameLengths distribution.
+ * Falls back to uniform random in [min, max] when no distribution exists.
  *
- * @param {string[]}               items
+ * @param {object} nameLengths  - { "2": {count, probability}, … }
+ * @param {number} minSyl
+ * @param {number} maxSyl
+ * @returns {number}
+ */
+function sampleWordLength(nameLengths, minSyl, maxSyl) {
+  if (!nameLengths || Object.keys(nameLengths).length === 0) {
+    return minSyl + Math.floor(Math.random() * (maxSyl - minSyl + 1));
+  }
+
+  // Collect valid lengths within [min, max]
+  const entries = Object.entries(nameLengths)
+    .map(([k, v]) => ({ len: parseInt(k, 10), prob: v.probability ?? v.count ?? 0 }))
+    .filter(e => e.len >= minSyl && e.len <= maxSyl);
+
+  if (entries.length === 0) {
+    return minSyl + Math.floor(Math.random() * (maxSyl - minSyl + 1));
+  }
+
+  const total = entries.reduce((s, e) => s + e.prob, 0);
+  let rand = Math.random() * total;
+  for (const e of entries) {
+    rand -= e.prob;
+    if (rand <= 0) return e.len;
+  }
+  return entries[entries.length - 1].len;
+}
+
+/**
+ * Picks an item from an array using frequency-weighted random selection.
+ * @param {string[]} items
  * @param {{ [syl: string]: number }} freq
  * @returns {string | null}
  */
@@ -339,18 +368,75 @@ export class WordGenerator {
     };
   }
 
-  /* ── Batch via stored language ───────────────── */
-
   /**
-   * Generates `count` unique pseudo-words from a stored language.
+   * Generates `count` words using the v4 weighted-length distribution.
+   * Falls back gracefully to rule-based when no v4 data is available.
    *
    * @param {string}          lang
    * @param {'rule'|'markov'} mode
    * @param {number}          count
    * @param {number}          minSyl
    * @param {number}          maxSyl
-   * @param {{ ignorePosition?: boolean, maxAttempts?: number }} [opts={}]
+   * @param {{ ignorePosition?: boolean, lengthMode?: 'weighted'|'minmax'|'random',
+   *            category?: string, maxAttempts?: number }} [opts={}]
    * @returns {{ word: string, syllables: string[] }[]}
+   */
+  generateWeighted(lang, mode, count, minSyl, maxSyl, opts = {}) {
+    if (!this._model.hasData(lang)) return [];
+
+    const v4     = this._model.getV4Data?.(lang);
+    const data   = this._model.getData(lang);
+    const catData = opts.category && opts.category !== 'any'
+      ? this._model._categoryData?.[lang]?.[opts.category]
+      : null;
+
+    // If category pool is available and large enough, use it
+    const useData = (catData && (catData.positions?.start?.length ?? 0) >= 20)
+      ? {
+          start:     catData.positions.start,
+          middle:    catData.positions.middle,
+          end:       catData.positions.end,
+          all:       catData.positions.all,
+          frequency: catData.frequency,
+          markov:    catData.markov,
+        }
+      : data;
+
+    const nameLengths = v4?.nameLengths ?? {};
+
+    return this._batch(useData, lang, mode, count, minSyl, maxSyl, {
+      ...opts,
+      _nameLengths: nameLengths,
+    });
+  }
+
+  /** @private — overrides target length when nameLengths distribution is available */
+  _runWithLength(data, mode, minSyl, maxSyl, opts) {
+    const nameLengths = opts._nameLengths;
+    const free        = opts.ignorePosition === true;
+
+    if (nameLengths && Object.keys(nameLengths).length > 0
+        && opts.lengthMode !== 'random' && opts.lengthMode !== 'minmax') {
+      // Sample target length from model distribution
+      const target = sampleWordLength(nameLengths, minSyl, maxSyl);
+      // Generate with fixed target length
+      if (mode === 'markov') {
+        return free
+          ? generateFreeMarkov(data, target, target)
+          : generateMarkov(data, target, target);
+      }
+      return free
+        ? generateFreePosition(data, target, target)
+        : generateRuleBased(data, target, target);
+    }
+
+    return this._run(data, mode, minSyl, maxSyl, opts);
+  }
+
+  /* ── Batch via stored language ───────────────── */
+
+  /**
+   * Generates `count` unique pseudo-words from a stored language.
    */
   generate(lang, mode, count, minSyl, maxSyl, opts = {}) {
     if (!this._model.hasData(lang)) return [];
@@ -385,14 +471,32 @@ export class WordGenerator {
     const hardStop    = count * maxAttempts;
     let   attempts    = 0;
 
+    // Use weighted length if v4 nameLengths available and not overridden
+    const hasNameLengths = opts._nameLengths && Object.keys(opts._nameLengths).length > 0;
+
     while (results.length < count && attempts < hardStop) {
       attempts++;
-      const r = this._fromData(data, lang, mode, minSyl, maxSyl, opts);
-      if (!r || r.word.length === 0) continue;
-      if (seen.has(r.word))          continue;
+      const raw = hasNameLengths
+        ? this._runWithLength(data, mode, minSyl, maxSyl, opts)
+        : this._run(data, mode, minSyl, maxSyl, opts);
+      if (!raw) continue;
 
-      seen.add(r.word);
-      results.push(r);
+      const filtered = this._filters.apply(raw.syllables, lang);
+      if (filtered.length < Math.max(1, minSyl)) continue;
+      if (!isWordPhonologicallyValid(filtered)) continue;
+      if (!isValidWordBoundaries(filtered)) continue;
+
+      const word = filtered.join('');
+      if (!word || seen.has(word)) continue;
+
+      const len = filtered.length;
+      const annotated = filtered.map((text, i) => ({
+        text,
+        type: i === 0 ? 'start' : i === len - 1 && len > 1 ? 'end' : 'middle',
+      }));
+
+      seen.add(word);
+      results.push({ syllables: filtered, annotated, word });
     }
 
     return results;

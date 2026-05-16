@@ -399,4 +399,63 @@ export class SyllableModel {
       this._data[lang] = d;
     }
   }
+
+  /**
+   * Imports a v4 (or v3) model JSON object from the browser builder.
+   *
+   * The v4 format uses a flat structure (not keyed by language):
+   *   { _meta, positions, frequency, markov, nameLengths, cvPatterns,
+   *     syllableStats, prefixPool, suffixPool, flags, categories }
+   *
+   * Stores extended v4 statistics alongside the core syllable model data
+   * so that the probabilistic generator can access them.
+   *
+   * @param {object} data   - Parsed v4 model JSON
+   * @param {string} profileId  - Key to store this model under
+   */
+  importV4(data, profileId) {
+    const version = data._meta?.version ?? '2.0.0';
+    const pos     = data.positions ?? {};
+
+    // Core syllable data — compatible with existing generator
+    const d = createLanguageData();
+    d.frequency = data.frequency ?? {};
+    d.markov    = data.markov    ?? {};
+    d.wordCount = data._meta?.stats?.wordCount ?? 0;
+    d.rejected  = data._meta?.stats?.rejected  ?? { noVowel: 0, cluster: 0 };
+
+    for (const s of (pos.start  ?? [])) d._startSet.add(s);
+    for (const s of (pos.middle ?? [])) d._middleSet.add(s);
+    for (const s of (pos.end    ?? [])) d._endSet.add(s);
+    for (const s of (pos.all    ?? [])) d._allSet.add(s);
+
+    _syncArrays(d);
+    this._data[profileId] = d;
+
+    // v4 extended statistics — stored separately for the probabilistic generator
+    if (!this._v4data) this._v4data = {};
+    this._v4data[profileId] = {
+      version,
+      nameLengths:   data.nameLengths   ?? {},
+      cvPatterns:    data.cvPatterns    ?? {},
+      syllableStats: data.syllableStats ?? {},
+      prefixPool:    data.prefixPool    ?? [],
+      suffixPool:    data.suffixPool    ?? [],
+      flags:         data.flags         ?? {},
+      categories:    data.categories    ?? {},
+    };
+
+    // Category data (same structure as v3, used by getCategoryPool)
+    if (!this._categoryData) this._categoryData = {};
+    this._categoryData[profileId] = data.categories ?? {};
+  }
+
+  /**
+   * Returns v4 extended statistics for a profile, or null.
+   * @param {string} profileId
+   * @returns {object|null}
+   */
+  getV4Data(profileId) {
+    return this._v4data?.[profileId] ?? null;
+  }
 }

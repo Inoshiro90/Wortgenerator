@@ -1,12 +1,15 @@
 /**
- * app.js — Application Entry Point
+ * app.js — v4
  *
- * New in v5:
- *  - ProfileManager: dynamic named profiles replace hard-coded language codes
- *  - Bug fix: Liang word arrays no longer fed to addWords() (caused wrong
- *    positional classification when vowel-free segments were filtered out)
- *  - Profile checkboxes replace the "Sprachen mischen" toggle
- *  - Nested A-Z syllable inspector
+ * Runtime orchestrator for the browser-based Wortgenerator.
+ *
+ * v4 changes vs v3:
+ *  - Removed hardcoded prebuilt model URLs and language selector
+ *  - Three-file upload system: .tex + .dic + .aff → browser model builder
+ *  - WebWorker-based pipeline with real progress bar
+ *  - Dynamic category/flag selects populated from built model
+ *  - v4 probabilistic generation (weighted word lengths, cv patterns)
+ *  - JSON model import retained for v2/v3/v4 compatibility
  */
 
 import {
@@ -16,6 +19,8 @@ import {
 import { SyllableModel }                              from './model.js';
 import { PhonologicalFilters }                        from './filters.js';
 import { WordGenerator }                              from './generator.js';
+import { loadModelFromFile, importModelData,
+         getCategoryPool, ModelLibrary }              from './model-v3-loader.js';
 import {
   initToast, showToast, setStatus,
   renderWordList, renderDataSummary, updateStatsBadges,
@@ -61,14 +66,26 @@ class ProfileManager {
   /** @param {string} id @returns {string} */
   getName(id)   { return this._profiles.get(id)?.name ?? id; }
 
+  /** @param {string} id @returns {boolean} */
+  has(id)       { return this._profiles.has(id); }
+
+  /**
+   * Returns the ID of the first profile matching the given name, or null.
+   * @param {string} name
+   * @returns {string|null}
+   */
+  findByName(name) {
+    for (const [id, p] of this._profiles) {
+      if (p.name === name) return id;
+    }
+    return null;
+  }
+
   /** @param {string} id @param {boolean} sel */
   setSelected(id, sel) {
     const p = this._profiles.get(id);
     if (p) p.selected = sel;
   }
-
-  /** @param {string} id @returns {boolean} */
-  has(id)     { return this._profiles.has(id); }
 
   /** @returns {number} */
   get size()  { return this._profiles.size; }
@@ -290,6 +307,72 @@ u\-ni\-fi\-ca\-tion
 const model   = new SyllableModel();
 const filters = new PhonologicalFilters();
 const gen     = new WordGenerator(model, filters);
+const library = new ModelLibrary();   // tracks loaded model metadata
+
+/* ─────────────────────────────────────────────────────────
+   v4: Three-file upload state
+   ─────────────────────────────────────────────────────── */
+
+/** Holds raw text content of the three upload slots. */
+const fileSlots = {
+  tex: null,   // { name, text }
+  dic: null,
+  aff: null,
+};
+
+/**
+ * Reads a File using TextDecoder, auto-detecting ISO-8859-1 vs UTF-8.
+ * @param {File} file
+ * @returns {Promise<string>}
+ */
+async function readFileText(file) {
+  const buf = await file.arrayBuffer();
+  // Try UTF-8 first; if replacement chars appear, retry as latin1
+  let text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+  if (text.includes('\uFFFD')) {
+    text = new TextDecoder('iso-8859-1').decode(buf);
+  }
+  return text;
+}
+
+/**
+ * Updates a file slot and refreshes the build button state.
+ * @param {'tex'|'dic'|'aff'} slot
+ * @param {File} file
+ */
+async function setFileSlot(slot, file) {
+  try {
+    const text = await readFileText(file);
+    fileSlots[slot] = { name: file.name, text };
+    updateSlotBadge(slot, file.name, 'ok');
+    updateBuildButton();
+  } catch (err) {
+    updateSlotBadge(slot, file.name, 'error');
+    showToast(`Datei „${file.name}" konnte nicht gelesen werden.`, 'error');
+  }
+}
+
+/** Updates the visual badge for an upload slot. */
+function updateSlotBadge(slot, name, state) {
+  const badge = $(`slot-badge-${slot}`);
+  const label = $(`slot-label-${slot}`);
+  if (badge) {
+    badge.textContent = state === 'ok' ? '✓' : '✕';
+    badge.className   = `slot-badge slot-badge--${state}`;
+  }
+  if (label) label.textContent = name;
+}
+
+/** Enables the build button only when .tex and .dic are loaded. */
+function updateBuildButton() {
+  const btn = $('buildModelBtn');
+  if (!btn) return;
+  const ready = fileSlots.tex !== null && fileSlots.dic !== null;
+  btn.disabled = !ready;
+  btn.title    = ready
+    ? (fileSlots.aff ? 'Modell bauen (.tex + .dic + .aff)' : 'Modell bauen (.tex + .dic, kein .aff)')
+    : '.tex und .dic Dateien werden benötigt';
+}
 
 /* ═══════════════════════════════════════════════════════════
    DOM HELPERS
@@ -642,6 +725,7 @@ function handleGenerate() {
   const maxSyl         = clamp(parseInt($('maxSyl').value)    ||  4, minSyl, 8);
   const debug          = $('debugMode').checked;
   const ignorePosition = $('ignorePosition').checked;
+  const category       = $('categorySelect')?.value ?? 'any';
   const genOpts        = { ignorePosition };
 
   // ── Collect selected profiles ────────────────────────────
@@ -656,12 +740,23 @@ function handleGenerate() {
   if (selected.length === 1) {
     const id = selected[0].id;
     if (!model.hasData(id)) {
-      showToast(`Keine Daten in Profil „${profiles.getName(id)}". Bitte zuerst Daten verarbeiten.`, 'error');
+      showToast(`Keine Daten in Profil "${profiles.getName(id)}". Bitte zuerst Daten verarbeiten.`, 'error');
       return;
     }
-    words = gen.generate(id, mode, count, minSyl, maxSyl, genOpts);
+    if (category && category !== 'any') {
+      const pool = getCategoryPool(model, id, category);
+      if (!pool.isFallback) {
+        words = gen.generateFromData(pool, mode, count, minSyl, maxSyl, genOpts);
+      } else {
+        words = gen.generateWeighted(id, mode, count, minSyl, maxSyl, { ...genOpts, category });
+        showToast(`Kategorie "${category}" hat zu wenig Daten — globales Modell.`, 'warning', 3000);
+      }
+    } else {
+      // Use weighted generation if v4 data available
+      words = gen.generateWeighted(id, mode, count, minSyl, maxSyl, genOpts);
+    }
   } else {
-    // Merge selected profiles
+    // Merge selected profiles (category not applied for multi-profile).
     const ids        = selected.map(p => p.id).filter(id => model.hasData(id));
     if (ids.length === 0) {
       showToast('Keine der ausgewählten Profile enthält Daten.', 'error');
@@ -686,10 +781,11 @@ function handleGenerate() {
   $('wordOutput').classList.add('word-output--animate');
 
   const profLabel = selected.length === 1
-    ? `„${profiles.getName(selected[0].id)}"`
+    ? `"${profiles.getName(selected[0].id)}"`
     : `${selected.length} Profile`;
-  const posLabel = ignorePosition ? ', positionsfrei' : '';
-  showToast(`${words.length} Wörter generiert (${profLabel}${posLabel}).`, 'success', 2000);
+  const catLabel  = (category && category !== 'any') ? `, ${category}` : '';
+  const posLabel  = ignorePosition ? ', positionsfrei' : '';
+  showToast(`${words.length} Wörter generiert (${profLabel}${catLabel}${posLabel}).`, 'success', 2000);
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -713,6 +809,229 @@ async function handleCopyAll() {
 }
 
 /* ═══════════════════════════════════════════════════════════
+   BROWSER MODEL BUILDER  (v4)
+   Launches a WebWorker to build a model from uploaded files.
+   ═══════════════════════════════════════════════════════════ */
+
+let _buildWorker = null;
+
+/**
+ * Builds a model from the three file slots using a WebWorker.
+ */
+async function handleBuildModel() {
+  const btn       = $('buildModelBtn');
+  const statusEl  = $('statusMsg');
+  const progressEl= $('buildProgressWrap');
+
+  if (!fileSlots.tex || !fileSlots.dic) {
+    showToast('.tex und .dic Dateien werden benötigt.', 'error');
+    return;
+  }
+
+  // Terminate any existing worker
+  if (_buildWorker) { _buildWorker.terminate(); _buildWorker = null; }
+
+  btn.disabled    = true;
+  btn.textContent = 'Baue Modell …';
+  statusEl.classList.remove('hidden');
+  setStatus(statusEl, 'Starte Browser-Builder …', 'info');
+  if (progressEl) progressEl.classList.remove('hidden');
+
+  // Derive label from dic filename
+  const dicName   = fileSlots.dic.name.replace(/\.[^.]+$/, '');
+  const profileId = profiles.findByName(dicName) ?? profiles.create(dicName);
+  const existing  = profiles.findByName(dicName);
+  if (existing && existing !== profileId) {
+    model.clear(existing);
+  }
+
+  try {
+    const result = await new Promise((resolve, reject) => {
+      _buildWorker = new Worker('./js/workers/build-worker.js', { type: 'module' });
+
+      _buildWorker.postMessage({
+        type:    'build',
+        texText: fileSlots.tex.text,
+        dicText: fileSlots.dic.text,
+        affText: fileSlots.aff?.text ?? null,
+        opts: {
+          language:  'custom',
+          label:     dicName,
+          texName:   fileSlots.tex.name,
+          dicName:   fileSlots.dic.name,
+          affName:   fileSlots.aff?.name ?? null,
+          chunkSize: 500,
+        },
+      });
+
+      _buildWorker.onmessage = (e) => {
+        const msg = e.data;
+        if (msg.type === 'progress') {
+          updateBuildProgress(msg);
+        } else if (msg.type === 'done') {
+          resolve(msg.model);
+        } else if (msg.type === 'error') {
+          reject(new Error(msg.message));
+        }
+      };
+      _buildWorker.onerror = (e) => reject(new Error(e.message));
+    });
+
+    // Import the built model
+    model.importV4(result, profileId);
+    library.register({
+      profileId,
+      language:   result._meta?.language ?? 'custom',
+      label:      result._meta?.label    ?? dicName,
+      version:    result._meta?.version  ?? '4.0.0',
+      categories: Object.keys(result.categories ?? {}),
+      flags:      Object.keys(result.flags ?? {}),
+      stats:      model.getStats(profileId),
+    });
+
+    const sel = $('profileSelect');
+    if (sel) { profiles.syncSelect(sel); sel.value = profileId; }
+    profiles.setSelected(profileId, true);
+
+    refreshAfterParse(profileId);
+    $('emptyState')?.classList.add('hidden');
+    $('generateBtn').disabled = false;
+
+    // Populate dynamic category and flag selects
+    syncCategorySelect(Object.keys(result.categories ?? {}));
+    syncFlagSelect(result.flags ?? {});
+
+    const s = model.getStats(profileId);
+    setStatus(statusEl,
+      `✓ Modell gebaut — ${s.uniqueAll.toLocaleString()} Silben · ` +
+      `${s.uniqueStart.toLocaleString()} Start · ${s.uniqueEnd.toLocaleString()} End ` +
+      (Object.keys(result.categories ?? {}).length ? `· Kategorien: ${Object.keys(result.categories).join(', ')}` : ''),
+      'success'
+    );
+    showToast(`Modell „${dicName}" gebaut.`, 'success');
+
+  } catch (err) {
+    setStatus(statusEl, `Builder-Fehler: ${err.message}`, 'error');
+    showToast('Modell konnte nicht gebaut werden.', 'error');
+    console.error('[v4 builder]', err);
+  } finally {
+    btn.disabled    = false;
+    btn.textContent = 'Modell erstellen';
+    updateBuildButton();
+    if (progressEl) progressEl.classList.add('hidden');
+    _buildWorker = null;
+  }
+}
+
+/** Updates the progress bar from a worker progress message. */
+function updateBuildProgress({ step, stepLabel, word, total, pct }) {
+  const bar   = $('buildProgressBar');
+  const label = $('buildProgressLabel');
+  const count = $('buildProgressCount');
+
+  if (bar)   bar.style.width   = `${pct}%`;
+  if (bar)   bar.setAttribute('aria-valuenow', pct);
+  if (label) label.textContent = `Schritt ${step}: ${stepLabel}`;
+  if (count && total > 0) {
+    count.textContent = `Wort ${word.toLocaleString()} / ${total.toLocaleString()} (${pct} %)`;
+  } else if (count) {
+    count.textContent = `${pct} %`;
+  }
+}
+
+/**
+ * Populates the flag <select> dynamically from the model's flag inventory.
+ * @param {object} flags  - model.flags  { flag: { count, semanticGuess, broadCategory, adds } }
+ */
+function syncFlagSelect(flags) {
+  const sel = $('flagSelect');
+  if (!sel) return;
+
+  sel.innerHTML = '<option value="any">Alle Flags</option>';
+  const sorted = Object.entries(flags)
+    .sort((a, b) => b[1].count - a[1].count)
+    .slice(0, 40);  // cap at 40 flags in the UI
+
+  for (const [flag, info] of sorted) {
+    const opt   = document.createElement('option');
+    opt.value   = flag;
+    const hint  = info.semanticGuess ? ` (${info.semanticGuess})` : '';
+    opt.textContent = `${flag}${hint}  ×${info.count.toLocaleString()}`;
+    sel.appendChild(opt);
+  }
+}
+
+
+/** Called when user drops / selects a .json file via the JSON-import input. */
+async function handleJsonFileImport(file) {
+  const statusEl = $('statusMsg');
+  statusEl.classList.remove('hidden');
+  setStatus(statusEl, `Importiere ${file.name} …`, 'info');
+
+  try {
+    const baseName = file.name.replace(/\.json$/i, '');
+    const existing = profiles.findByName(baseName);
+    const pid      = existing ?? profiles.create(baseName);
+
+    const result = await loadModelFromFile(file, pid, model);
+    library.register(result);
+
+    const sel = $('profileSelect');
+    if (sel) { profiles.syncSelect(sel); sel.value = pid; }
+    profiles.setSelected(pid, true);
+    refreshAfterParse(pid);
+    $('emptyState')?.classList.add('hidden');
+    $('generateBtn').disabled = false;
+
+    syncCategorySelect(result.categories ?? []);
+    if (result.flags) syncFlagSelect(result.flags);
+
+    const s = result.stats;
+    setStatus(statusEl,
+      `✓ ${result.label || baseName} (v${result.version}) — ` +
+      `${s.uniqueAll.toLocaleString()} Silben` +
+      (result.categories?.length ? ` · ${result.categories.join(', ')}` : ''),
+      'success'
+    );
+    showToast(`JSON importiert: ${result.label || baseName}`, 'success');
+
+  } catch (err) {
+    setStatus(statusEl, `Import-Fehler: ${err.message}`, 'error');
+    showToast('JSON konnte nicht importiert werden.', 'error');
+    console.error('[Wortgenerator] json import failed:', err);
+  }
+}
+
+/**
+ * Synchronises the category <select> from loaded model categories.
+ * @param {string[]} categories
+ */
+function syncCategorySelect(categories) {
+  const sel = $('categorySelect');
+  if (!sel) return;
+  const allCats = new Set(['any']);
+  for (const entry of library.getAll()) {
+    for (const c of (entry.categories ?? [])) allCats.add(c);
+  }
+  for (const c of categories) allCats.add(c);
+  const prev = sel.value;
+  sel.innerHTML = '';
+  const LABELS = {
+    any: 'Alle Kategorien',
+    NOUN: 'Nomen', VERB: 'Verben', ADJECTIVE: 'Adjektive',
+    PREFIXED: 'Präfixwörter', DERIVED: 'Ableitungen',
+    COMPOUND: 'Komposita', UNKNOWN: 'Unklassifiziert',
+  };
+  for (const cat of allCats) {
+    const opt = document.createElement('option');
+    opt.value       = cat;
+    opt.textContent = LABELS[cat] ?? cat;
+    sel.appendChild(opt);
+  }
+  if ([...allCats].includes(prev)) sel.value = prev;
+}
+
+/* ═══════════════════════════════════════════════════════════
    UTILITY
    ═══════════════════════════════════════════════════════════ */
 
@@ -728,16 +1047,69 @@ function init() {
   setupTheme();
   setupFileInput();
 
-  $('clipboardBtn').addEventListener('click', handleClipboard);
-  // $('demoBtn')     .addEventListener('click', handleLoadDemo);
-  $('parseBtn')    .addEventListener('click', handleParse);
-  $('generateBtn') .addEventListener('click', handleGenerate);
-  $('copyAllBtn')  .addEventListener('click', handleCopyAll);
+  // ── v4 file-slot uploads ──────────────────────────────────
+  for (const slot of ['tex', 'dic', 'aff']) {
+    const input    = $(`upload-${slot}`);
+    const dropZone = $(`dropzone-${slot}`);
 
-  // Ctrl+Enter in textarea → parse
-  $('textInput').addEventListener('keydown', e => {
+    if (input) {
+      input.addEventListener('change', async () => {
+        const file = input.files?.[0];
+        if (file) { await setFileSlot(slot, file); input.value = ''; }
+      });
+    }
+
+    if (dropZone) {
+      dropZone.addEventListener('dragover',  e => { e.preventDefault(); dropZone.classList.add('drag-over'); });
+      dropZone.addEventListener('dragleave', ()  => dropZone.classList.remove('drag-over'));
+      dropZone.addEventListener('drop', async e => {
+        e.preventDefault();
+        dropZone.classList.remove('drag-over');
+        const file = e.dataTransfer?.files?.[0];
+        if (file) { await setFileSlot(slot, file); }
+      });
+      // Click on drop zone triggers file input
+      dropZone.addEventListener('click', () => input?.click());
+    }
+  }
+
+  // Build model button
+  const buildBtn = $('buildModelBtn');
+  if (buildBtn) buildBtn.addEventListener('click', handleBuildModel);
+
+  // ── JSON model import ─────────────────────────────────────
+  const jsonInput = $('jsonFileInput');
+  if (jsonInput) {
+    jsonInput.addEventListener('change', async () => {
+      const file = jsonInput.files?.[0];
+      if (file) { await handleJsonFileImport(file); jsonInput.value = ''; }
+    });
+  }
+  const jsonDropZone = $('jsonDropZone');
+  if (jsonDropZone) {
+    jsonDropZone.addEventListener('dragover', e => { e.preventDefault(); jsonDropZone.classList.add('drag-over'); });
+    jsonDropZone.addEventListener('dragleave', ()  => jsonDropZone.classList.remove('drag-over'));
+    jsonDropZone.addEventListener('drop', async e => {
+      e.preventDefault();
+      jsonDropZone.classList.remove('drag-over');
+      const file = e.dataTransfer?.files?.[0];
+      if (file?.name.endsWith('.json')) await handleJsonFileImport(file);
+      else showToast('Nur .json-Dateien werden unterstützt.', 'error');
+    });
+  }
+
+  // ── Existing handlers ─────────────────────────────────────
+  $('clipboardBtn')?.addEventListener('click', handleClipboard);
+  $('parseBtn')    ?.addEventListener('click', handleParse);
+  $('generateBtn') ?.addEventListener('click', handleGenerate);
+  $('copyAllBtn')  ?.addEventListener('click', handleCopyAll);
+
+  $('textInput')?.addEventListener('keydown', e => {
     if (e.ctrlKey && e.key === 'Enter') handleParse();
   });
+
+  // Initialise build button state
+  updateBuildButton();
 }
 
 document.addEventListener('DOMContentLoaded', init);
