@@ -1,67 +1,110 @@
 /**
- * js/core/model-builder.js
+ * js/core/model-builder.js  — v4.1 (no .aff / no flags / no categories)
  *
- * Browser pipeline orchestrator for v4 model building.
- * Runs entirely in a WebWorker context (or main thread with async chunking).
+ * Browser pipeline: .tex + .dic → v4 JSON model.
  *
- * Pipeline steps (matches UI progress labels):
- *  1  Parse .tex  → Liang patterns
- *  2  Parse .dic  → LemmaEntry[]
- *  3  Parse .aff  → AffixRuleSet + flag semantics
- *  4  Classify    → category per lemma
- *  5  Syllabify   → FullLiangInterpreter per lemma  [slow, chunked]
- *  6  Analyse     → ProbabilityAnalyzer (CV, lengths, stats)
- *  7  Serialize   → v4 JSON model
- *
- * Progress events emitted via onProgress callback:
- *   { step, stepLabel, word, total, pct }
+ * Steps:
+ *  1  Parse Liang patterns (.tex)
+ *  2  Parse dictionary (.dic)
+ *  3  Classify via heuristics (no .aff)
+ *  4  Syllabify words  [chunked, yields to event loop]
+ *  5  Analyse: CV, lengths, positional stats
+ *  6  Compute probabilities
+ *  7  Build Markov model
+ *  8  Serialise JSON
  */
 
 import { parseLiangPatterns, FullLiangInterpreter } from './liang-interpreter.js';
 import { parseDictionary }                          from './dic-parser.js';
-import { parseAffixRules, inferFlagSemantics,
-         guessToBroadCategory, summarizeAffixRules,
-         getAddStrings }                            from './aff-parser.js';
 import { ProbabilityAnalyzer, buildPositionalPools }from './probability-analyzer.js';
 
-/* ─────────────────────────────────────────────────────────────────────────────
-   Build steps metadata
-   ───────────────────────────────────────────────────────────────────────────── */
+/* ─────────────────────────────────────────────────────────
+   Build steps
+   ───────────────────────────────────────────────────────── */
 
 export const BUILD_STEPS = [
-  { id: 1,  label: 'Parse Liang-Patterns (.tex)' },
-  { id: 2,  label: 'Parse Wörterbuch (.dic)' },
-  { id: 3,  label: 'Parse Affix-Regeln (.aff)' },
-  { id: 4,  label: 'Klassifiziere Lemmata' },
-  { id: 5,  label: 'Silbifizierung' },
-  { id: 6,  label: 'Analysiere CV-Muster' },
-  { id: 7,  label: 'Analysiere Positionen' },
-  { id: 8,  label: 'Berechne Wahrscheinlichkeiten' },
-  { id: 9,  label: 'Baue Markov-Modell' },
-  { id: 10, label: 'Baue Kategorien-Modelle' },
-  { id: 11, label: 'Erzeuge Flag-Inventar' },
-  { id: 12, label: 'Serialisiere JSON' },
+  { id: 1, label: 'Parse Liang-Patterns (.tex)' },
+  { id: 2, label: 'Parse Wörterbuch (.dic)' },
+  { id: 3, label: 'Silbifizierung' },
+  { id: 4, label: 'CV-Muster analysieren' },
+  { id: 5, label: 'Wahrscheinlichkeiten berechnen' },
+  { id: 6, label: 'Markov-Modell aufbauen' },
+  { id: 7, label: 'Serialisiere JSON' },
 ];
-
 const TOTAL_STEPS = BUILD_STEPS.length;
 
-/* ─────────────────────────────────────────────────────────────────────────────
-   Vowel / cluster validation (self-contained, no filters.js dep in worker)
-   ───────────────────────────────────────────────────────────────────────────── */
+/* ─────────────────────────────────────────────────────────
+   Vowel / cluster validation
+   ───────────────────────────────────────────────────────── */
 
 const VOWELS_RE = /[aeiouyäöüAEIOUYÄÖÜéàèêâîûœæùìòáíóúýÁÉÍÓÚÀÈÌÒÙÂÊÎÔÛãõñçß]/;
-
-function hasVowel(s)      { return VOWELS_RE.test(s); }
+function hasVowel(s)    { return VOWELS_RE.test(s); }
 function maxConsRun(s) {
-  const parts = s.toLowerCase().split(VOWELS_RE);
-  let max = 0; for (const p of parts) if (p.length > max) max = p.length;
+  let max = 0;
+  for (const p of s.toLowerCase().split(VOWELS_RE)) if (p.length > max) max = p.length;
   return max;
 }
-function isSylValid(s)    { return s && s.length > 0 && hasVowel(s) && maxConsRun(s) <= 4; }
+function isSylValid(s)  {
+  return s &&
+         s.length > 0 &&
+         s.length <= MAX_SYL_LEN &&  // reject segments too long to be a single syllable
+         hasVowel(s) &&
+         maxConsRun(s) <= 4;
+}
 
-/* ─────────────────────────────────────────────────────────────────────────────
-   CategoryBucket — minimal in-worker accumulator
-   ───────────────────────────────────────────────────────────────────────────── */
+/**
+ * MAX segment length for a single syllable.
+ * Segments longer than this after Liang processing are almost never valid single
+ * syllables — they are compound words or foreign words not covered by the patterns.
+ * These get a simple CV-boundary fallback split, then the same isSylValid filter.
+ */
+const MAX_SYL_LEN = 7;
+
+/**
+ * Fallback syllabifier for segments Liang could not split.
+ *
+ * Algorithm: onset maximization — split before the onset of each new vowel group.
+ * For a segment "thinktan": th-i-nk-ta-n → split before each new VC boundary.
+ * This is a heuristic only; it's used as last resort for unsplit long segments.
+ *
+ * Segments shorter than MAX_SYL_LEN are returned as-is.
+ *
+ * @param {string} seg  Lowercase segment
+ * @returns {string[]}
+ */
+function syllabifyFallback(seg) {
+  if (seg.length <= MAX_SYL_LEN) return [seg];  // short enough, treat as syllable
+
+  const syls = [];
+  let cur = '';
+  // Walk through chars; split at consonant→vowel boundary (after ≥ 2 chars)
+  for (let i = 0; i < seg.length; i++) {
+    cur += seg[i];
+    const isVowel = VOWELS_RE.test(seg[i]);
+    const nextIsVowel = i + 1 < seg.length && VOWELS_RE.test(seg[i + 1]);
+    // Split AFTER a vowel if:
+    //  - Current char is a vowel
+    //  - Next char is a consonant (starts onset of next syllable)
+    //  - Char after that is a vowel (so there IS a next syllable)
+    //  - Current accumulation is long enough (≥ 2 chars)
+    if (
+      isVowel &&
+      !nextIsVowel &&
+      cur.length >= 2 &&
+      i + 2 < seg.length &&
+      VOWELS_RE.test(seg[i + 2])
+    ) {
+      syls.push(cur);
+      cur = '';
+    }
+  }
+  if (cur) syls.push(cur);
+  return syls.length >= 2 ? syls : [seg];
+}
+
+/* ─────────────────────────────────────────────────────────
+   Syllable accumulator bucket
+   ───────────────────────────────────────────────────────── */
 
 class Bucket {
   constructor() {
@@ -78,8 +121,7 @@ class Bucket {
     this.words++;
     const n = syls.length;
     this.startSet.add(syls[0]);
-    if (n >= 2) this.endSet.add(syls[n - 1]);
-    else        this.endSet.add(syls[0]);
+    (n >= 2 ? this.endSet : this.startSet).add(syls[n - 1]);
     for (let i = 1; i < n - 1; i++) this.middleSet.add(syls[i]);
     for (const s of syls) {
       this.allSet.add(s);
@@ -91,11 +133,15 @@ class Bucket {
       this.markov[f][t] = (this.markov[f][t] || 0) + 1;
     }
   }
-  toJSON(globalFreq) {
-    const sort = set => [...set].sort((a, b) => (globalFreq[b] || 0) - (globalFreq[a] || 0));
+  toJSON(freq) {
+    const sort = set => [...set].sort((a, b) => (freq[b] || 0) - (freq[a] || 0));
     return {
-      positions: { start: sort(this.startSet), middle: sort(this.middleSet),
-                   end: sort(this.endSet), all: sort(this.allSet) },
+      positions: {
+        start:  sort(this.startSet),
+        middle: sort(this.middleSet),
+        end:    sort(this.endSet),
+        all:    sort(this.allSet),
+      },
       frequency: this.freq,
       markov:    this.markov,
       _wordCount: this.words,
@@ -106,199 +152,107 @@ class Bucket {
   }
 }
 
-/* ─────────────────────────────────────────────────────────────────────────────
-   ModelBuilder
-   ───────────────────────────────────────────────────────────────────────────── */
+/* ─────────────────────────────────────────────────────────
+   buildModel
+   ───────────────────────────────────────────────────────── */
 
 /**
- * Builds a v4 model from raw text inputs.
- *
- * @param {object}   inputs
- * @param {string}   inputs.texText  - .tex file content
- * @param {string}   inputs.dicText  - .dic file content
- * @param {string}   [inputs.affText]  - .aff file content (optional)
+ * @param {{ texText: string, dicText: string }} inputs
  * @param {object}   [opts]
- * @param {string}   [opts.language='custom']
+ * @param {string}   [opts.language]
  * @param {string}   [opts.label]
  * @param {string}   [opts.texName]
  * @param {string}   [opts.dicName]
- * @param {string}   [opts.affName]
- * @param {number}   [opts.hyphenMinLeft=2]
- * @param {number}   [opts.hyphenMinRight=2]
- * @param {number}   [opts.dicMinLength=4]
- * @param {number}   [opts.dicMaxLength=20]
- * @param {number}   [opts.chunkSize=500]  - words per async chunk
- * @param {function} [opts.onProgress]  - callback({step,stepLabel,word,total,pct})
+ * @param {number}   [opts.hyphenMinLeft=1]   — 1 (not 2) because we need syllabification,
+ *                                              not typographic hyphenation.  The standard TeX
+ *                                              \lefthyphenmin=2 prevents splits like «a|belsch»
+ *                                              which are perfectly valid syllable boundaries.
+ * @param {number}   [opts.hyphenMinRight=1]
+ * @param {number}   [opts.chunkSize=500]
+ * @param {Function} [opts.onProgress]
  * @returns {Promise<object>}  v4 JSON model
  */
 export async function buildModel(inputs, opts = {}) {
   const {
-    language     = 'custom',
-    label        = 'Custom Model',
-    texName      = 'patterns.tex',
-    dicName      = 'dictionary.dic',
-    affName      = 'affixes.aff',
-    hyphenMinLeft  = 2,
-    hyphenMinRight = 2,
-    dicMinLength   = 4,
-    dicMaxLength   = 20,
+    language       = 'custom',
+    label          = 'Custom Model',
+    texName        = 'patterns.tex',
+    dicName        = 'dictionary.dic',
+    hyphenMinLeft  = 1,   // Root-cause fix: 1 (not 2) — we need syllabification boundaries,
+    hyphenMinRight = 1,   // not TeX typographic hyphenation safety margins.
     chunkSize      = 500,
     onProgress     = () => {},
   } = opts;
 
   function progress(stepId, word = 0, total = 0) {
     const stepLabel = BUILD_STEPS.find(s => s.id === stepId)?.label ?? `Step ${stepId}`;
-    const pct = total > 0
-      ? Math.round((stepId - 1) / TOTAL_STEPS * 100 + (word / total) * (100 / TOTAL_STEPS))
-      : Math.round((stepId - 1) / TOTAL_STEPS * 100);
+    const base = (stepId - 1) / TOTAL_STEPS * 100;
+    const pct  = total > 0
+      ? Math.round(base + (word / total) * (100 / TOTAL_STEPS))
+      : Math.round(base);
     onProgress({ step: stepId, stepLabel, word, total, pct: Math.min(pct, 99) });
   }
 
-  // ── Step 1: Parse Liang patterns ──────────────────────────
+  // ── Step 1: Liang patterns ─────────────────────────────
   progress(1);
   const patterns = parseLiangPatterns(inputs.texText);
   const interp   = new FullLiangInterpreter(patterns, { left: hyphenMinLeft, right: hyphenMinRight });
 
-  // ── Step 2: Parse dictionary ───────────────────────────────
+  // ── Step 2: Dictionary ─────────────────────────────────
   progress(2);
   const lemmata = parseDictionary(inputs.dicText, {
-    minLength: dicMinLength,
-    maxLength: dicMaxLength,
-    lowercase: true,
-    includeProper: false,
+    minLength: 4, maxLength: 20, lowercase: true, includeProper: false,
   });
 
-  // ── Step 3: Parse affix rules ──────────────────────────────
-  progress(3);
-  let ruleSet         = null;
-  let flagSemantics   = null;   // Map<flag, semanticGuess>
-  let flagBroadCats   = null;   // Map<flag, broadCategory>
-  let affSummary      = null;
-  let flagInventory   = {};     // flag → { count, adds, semanticGuess, broadCategory }
-
-  if (inputs.affText) {
-    ruleSet       = parseAffixRules(inputs.affText);
-    flagSemantics = inferFlagSemantics(ruleSet);
-    flagBroadCats = new Map();
-    affSummary    = summarizeAffixRules(ruleSet);
-
-    for (const [flag, guess] of flagSemantics) {
-      flagBroadCats.set(flag, guessToBroadCategory(guess));
-    }
-
-    // Build flag inventory (counts filled later)
-    for (const flag of ruleSet.keys()) {
-      flagInventory[flag] = {
-        count:         0,
-        adds:          getAddStrings(ruleSet, flag),
-        semanticGuess: flagSemantics.get(flag) ?? null,
-        broadCategory: flagBroadCats.get(flag) ?? 'UNKNOWN',
-      };
-    }
-  }
-
-  // ── Step 4: Classify lemmata ───────────────────────────────
-  progress(4);
-  // Classify each lemma by its dominant flag category
-  const classified = lemmata.map(entry => {
-    let category = 'UNKNOWN';
-    if (flagBroadCats) {
-      const cats = entry.flags.map(f => flagBroadCats.get(f) ?? 'UNKNOWN');
-      const PRIORITY = ['VERB', 'NOUN', 'ADJECTIVE', 'DERIVED', 'PREFIXED', 'COMPOUND'];
-      for (const p of PRIORITY) {
-        if (cats.includes(p)) { category = p; break; }
-      }
-    }
-    // Update flag inventory counts
-    for (const f of entry.flags) {
-      if (flagInventory[f]) flagInventory[f].count++;
-    }
-    return { ...entry, category };
-  });
-
-  // ── Steps 5–10: Syllabify + analyse ───────────────────────
-  const global = new Bucket();
-  const cats   = new Map();     // category → Bucket
-  const prob   = new ProbabilityAnalyzer();
-
-  const total  = classified.length;
-  let   rejected = { noVowel: 0, cluster: 0 };
+  // ── Steps 3–6: Syllabify + analyse ────────────────────
+  const bucket   = new Bucket();
+  const prob     = new ProbabilityAnalyzer();
+  const rejected = { noVowel: 0, cluster: 0 };
+  const total    = lemmata.length;
 
   for (let i = 0; i < total; i += chunkSize) {
-    // Progress update at start of each chunk
-    progress(5, i, total);
-
-    const chunk = classified.slice(i, i + chunkSize);
-
-    for (const { lemma, category } of chunk) {
+    progress(3, i, total);
+    const chunk = lemmata.slice(i, i + chunkSize);
+    for (const { lemma } of chunk) {
       const rawSyls = interp.applyToWord(lemma);
+      const valid   = [];
 
-      // Validate syllables
-      const valid = [];
       for (const s of rawSyls) {
-        if (!isSylValid(s)) {
-          if (!hasVowel(s)) rejected.noVowel++;
-          else              rejected.cluster++;
-        } else {
-          valid.push(s);
+        // Apply CV-fallback heuristic to segments that are too long to be a single syllable.
+        // These arise when Liang has no matching patterns (foreign words, compounds).
+        const candidates = syllabifyFallback(s);
+
+        for (const seg of candidates) {
+          if (!isSylValid(seg)) {
+            if (!hasVowel(seg)) rejected.noVowel++;
+            else                rejected.cluster++;
+          } else {
+            valid.push(seg);
+          }
         }
       }
+
       if (valid.length === 0) continue;
-
-      // Global bucket
-      global.add(valid);
-
-      // Category bucket
-      if (category && category !== 'UNKNOWN') {
-        if (!cats.has(category)) cats.set(category, new Bucket());
-        cats.get(category).add(valid);
-      }
-
-      // Probability analysis
+      bucket.add(valid);
       prob.addWord(valid);
     }
-
-    // Yield control back to the event loop every chunk
     await new Promise(r => setTimeout(r, 0));
   }
 
-  // ── Step 6-8: Finalize analysis ────────────────────────────
-  progress(6, total, total);
+  progress(4, total, total);
   await new Promise(r => setTimeout(r, 0));
 
-  progress(8);
+  progress(5);
   const { nameLengths, cvPatterns, syllableStats } = prob.finalize();
 
-  // ── Step 9: Already built Markov in Bucket.add() ──────────
-  progress(9);
+  progress(6);
   await new Promise(r => setTimeout(r, 0));
 
-  // ── Step 10: Category models ───────────────────────────────
-  progress(10);
-  const MIN_CAT_WORDS = 20;
-  const categories = {};
-  const globalFreq  = global.freq;
-
-  for (const [cat, bucket] of cats) {
-    if (bucket.words < MIN_CAT_WORDS) continue;
-    categories[cat] = bucket.toJSON(bucket.freq);
-  }
-
-  // ── Step 11: Prefix/suffix pools ──────────────────────────
-  progress(11);
+  // ── Step 7: Serialise ──────────────────────────────────
+  progress(7);
+  const globalFreq = bucket.freq;
+  const sort       = set => [...set].sort((a, b) => (globalFreq[b] || 0) - (globalFreq[a] || 0));
   const { prefixPool, suffixPool } = buildPositionalPools(syllableStats);
-
-  // ── Step 12: Serialize ─────────────────────────────────────
-  progress(12);
-
-  const sortedGlobal = (set) =>
-    [...set].sort((a, b) => (globalFreq[b] || 0) - (globalFreq[a] || 0));
-
-  const catStats = {};
-  for (const [c, b] of cats) {
-    if (b.words < MIN_CAT_WORDS) continue;
-    catStats[c] = { words: b.words, silben: b.allSet.size, bigrams: b.bigrams };
-  }
 
   const model = {
     _meta: {
@@ -306,50 +260,36 @@ export async function buildModel(inputs, opts = {}) {
       language,
       label,
       created:     new Date().toISOString(),
-      sources: {
-        tex: texName,
-        dic: dicName,
-        aff: affName || null,
-      },
+      sources:     { tex: texName, dic: dicName },
       stats: {
-        wordCount:     global.words,
-        uniqueAll:     global.allSet.size,
-        uniqueStart:   global.startSet.size,
-        uniqueMiddle:  global.middleSet.size,
-        uniqueEnd:     global.endSet.size,
-        markovBigrams: global.bigrams,
-        categories:    catStats,
+        wordCount:     bucket.words,
+        uniqueAll:     bucket.allSet.size,
+        uniqueStart:   bucket.startSet.size,
+        uniqueMiddle:  bucket.middleSet.size,
+        uniqueEnd:     bucket.endSet.size,
+        markovBigrams: bucket.bigrams,
         rejected,
-        liang: {
-          patterns: patterns.length,
-          hyphenMin: { left: hyphenMinLeft, right: hyphenMinRight },
-        },
-        affix: affSummary ?? null,
+        liang: { patterns: patterns.length, hyphenMin: { left: hyphenMinLeft, right: hyphenMinRight } },
       },
     },
-
-    // ── Global model (backward-compatible with v2/v3) ─────────
+    // v2/v3-compatible top-level
     positions: {
-      start:  sortedGlobal(global.startSet),
-      middle: sortedGlobal(global.middleSet),
-      end:    sortedGlobal(global.endSet),
-      all:    sortedGlobal(global.allSet),
+      start:  sort(bucket.startSet),
+      middle: sort(bucket.middleSet),
+      end:    sort(bucket.endSet),
+      all:    sort(bucket.allSet),
     },
     frequency: globalFreq,
-    markov:    global.markov,
-
-    // ── v4 extended statistics ─────────────────────────────────
+    markov:    bucket.markov,
+    // v4 extended
     nameLengths,
     cvPatterns,
     syllableStats,
     prefixPool,
     suffixPool,
-
-    // ── Flag inventory (dynamic, from .aff) ───────────────────
-    flags: flagInventory,
-
-    // ── Category sub-models ────────────────────────────────────
-    categories,
+    // No flags, no categories in this build
+    flags:      {},
+    categories: {},
   };
 
   onProgress({ step: TOTAL_STEPS, stepLabel: 'Fertig', word: total, total, pct: 100 });

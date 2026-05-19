@@ -216,8 +216,19 @@ export class LiangInterpreter {
   /**
    * Derives syllable segments from letter string + weight array.
    *
-   * Simplified rule: split at every position where weight > 0.
-   * (Full rule would be: split only where weight is odd.)
+   * Full Liang rule: split ONLY at positions where weight is ODD.
+   * Odd  weights (1,3,5,7,9) → hyphenation ALLOWED at this position.
+   * Even weights (2,4,6,8)   → hyphenation INHIBITED (suppress break).
+   *
+   * Root-cause fix (v4.2):
+   *   Previously split at weights[i] > 0 (any weight), which incorrectly
+   *   split at even-weight positions (break-inhibit markers). This produced
+   *   wrong syllable segments from patterns with even-only weights.
+   *
+   * Additional constraint: segments > MAX_SEG_LEN characters are discarded.
+   * Patterns whose digits appear only at word-boundary positions (first/last)
+   * produce the full letter sequence as a single segment. These long sequences
+   * are not valid syllable candidates (e.g. "yunnan" from pattern "2yunnan1").
    *
    * @param {string}   letters
    * @param {number[]} weights  length = letters.length + 1
@@ -226,18 +237,25 @@ export class LiangInterpreter {
   _segmentsFromWeights(letters, weights) {
     if (!letters) return [];
 
+    const MAX_SEG_LEN = 6; // syllables longer than 6 chars are almost never valid
     const parts  = [];
     let   current = '';
 
     for (let i = 0; i < letters.length; i++) {
-      // Weight at position i (before letter i)
-      if (i > 0 && weights[i] > 0) {
-        if (current.length >= this._minLen) parts.push(current);
+      // Weight at position i means: weight BEFORE letter[i].
+      // Split only when weight is ODD (hyphenation allowed), not even (inhibited).
+      if (i > 0 && (weights[i] & 1) === 1) {
+        if (current.length >= this._minLen && current.length <= MAX_SEG_LEN) {
+          parts.push(current);
+        }
         current = '';
       }
       current += letters[i];
     }
-    if (current.length >= this._minLen) parts.push(current);
+    // Push final segment if valid
+    if (current.length >= this._minLen && current.length <= MAX_SEG_LEN) {
+      parts.push(current);
+    }
 
     return parts;
   }

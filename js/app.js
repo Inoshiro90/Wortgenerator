@@ -1,15 +1,15 @@
 /**
- * app.js — v4
+ * app.js — v4.1
  *
  * Runtime orchestrator for the browser-based Wortgenerator.
  *
- * v4 changes vs v3:
- *  - Removed hardcoded prebuilt model URLs and language selector
- *  - Three-file upload system: .tex + .dic + .aff → browser model builder
- *  - WebWorker-based pipeline with real progress bar
- *  - Dynamic category/flag selects populated from built model
- *  - v4 probabilistic generation (weighted word lengths, cv patterns)
- *  - JSON model import retained for v2/v3/v4 compatibility
+ * v4.1 changes:
+ *  - Removed .aff upload slot and all flag/category logic
+ *  - Added analysis panels (Namensteiler-style)
+ *  - Added length-mode controls (weighted/fixed/range/random)
+ *  - Added starting-letter filter
+ *  - Seeded RNG support
+ *  - utils.js shared helpers
  */
 
 import {
@@ -20,7 +20,10 @@ import { SyllableModel }                              from './model.js';
 import { PhonologicalFilters }                        from './filters.js';
 import { WordGenerator }                              from './generator.js';
 import { loadModelFromFile, importModelData,
-         getCategoryPool, ModelLibrary }              from './model-v3-loader.js';
+         ModelLibrary }                               from './model-v3-loader.js';
+import { extractPrefixLetters, debounce,
+         createSeededRNG, setRNG, resetRNG }          from './utils.js';
+import { renderAnalysisPanels }                       from './analysis-tables.js';
 import {
   initToast, showToast, setStatus,
   renderWordList, renderDataSummary, updateStatsBadges,
@@ -313,11 +316,10 @@ const library = new ModelLibrary();   // tracks loaded model metadata
    v4: Three-file upload state
    ─────────────────────────────────────────────────────── */
 
-/** Holds raw text content of the three upload slots. */
+/** Holds raw text content of the two upload slots. */
 const fileSlots = {
   tex: null,   // { name, text }
   dic: null,
-  aff: null,
 };
 
 /**
@@ -327,17 +329,14 @@ const fileSlots = {
  */
 async function readFileText(file) {
   const buf = await file.arrayBuffer();
-  // Try UTF-8 first; if replacement chars appear, retry as latin1
   let text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
-  if (text.includes('\uFFFD')) {
-    text = new TextDecoder('iso-8859-1').decode(buf);
-  }
+  if (text.includes('\uFFFD')) text = new TextDecoder('iso-8859-1').decode(buf);
   return text;
 }
 
 /**
  * Updates a file slot and refreshes the build button state.
- * @param {'tex'|'dic'|'aff'} slot
+ * @param {'tex'|'dic'} slot
  * @param {File} file
  */
 async function setFileSlot(slot, file) {
@@ -352,26 +351,19 @@ async function setFileSlot(slot, file) {
   }
 }
 
-/** Updates the visual badge for an upload slot. */
 function updateSlotBadge(slot, name, state) {
   const badge = $(`slot-badge-${slot}`);
   const label = $(`slot-label-${slot}`);
-  if (badge) {
-    badge.textContent = state === 'ok' ? '✓' : '✕';
-    badge.className   = `slot-badge slot-badge--${state}`;
-  }
+  if (badge) { badge.textContent = state === 'ok' ? '✓' : '✕'; badge.className = `slot-badge slot-badge--${state}`; }
   if (label) label.textContent = name;
 }
 
-/** Enables the build button only when .tex and .dic are loaded. */
 function updateBuildButton() {
   const btn = $('buildModelBtn');
   if (!btn) return;
   const ready = fileSlots.tex !== null && fileSlots.dic !== null;
   btn.disabled = !ready;
-  btn.title    = ready
-    ? (fileSlots.aff ? 'Modell bauen (.tex + .dic + .aff)' : 'Modell bauen (.tex + .dic, kein .aff)')
-    : '.tex und .dic Dateien werden benötigt';
+  btn.title    = ready ? 'Modell erstellen aus .tex + .dic' : '.tex und .dic Dateien werden benötigt';
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -416,68 +408,6 @@ function setupTheme() {
   });
 }
 
-/* ═══════════════════════════════════════════════════════════
-   FILE INPUT
-   ═══════════════════════════════════════════════════════════ */
-
-function setupFileInput() {
-  const zone      = $('uploadZone');
-  const fileInput = $('fileInput');
-
-  // Click handler
-  zone.addEventListener('click', () => fileInput.click());
-  zone.addEventListener('keydown', e => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      fileInput.click();
-    }
-  });
-
-  // Drag-and-drop
-  zone.addEventListener('dragover', e => {
-    e.preventDefault();
-    zone.classList.add('upload-zone--active');
-  });
-  zone.addEventListener('dragleave', e => {
-    if (!zone.contains(e.relatedTarget)) {
-      zone.classList.remove('upload-zone--active');
-    }
-  });
-  zone.addEventListener('drop', e => {
-    e.preventDefault();
-    zone.classList.remove('upload-zone--active');
-    const file = e.dataTransfer.files[0];
-    if (file) handleFile(file);
-  });
-
-  // Standard input change
-  fileInput.addEventListener('change', e => {
-    const file = e.target.files[0];
-    if (file) handleFile(file);
-    // Reset so same file can be re-loaded
-    fileInput.value = '';
-  });
-}
-
-/**
- * Reads a File object and populates the textarea.
- * @param {File} file
- */
-function handleFile(file) {
-  const ALLOWED = /\.(tex|txt|sty)$/i;
-  if (!ALLOWED.test(file.name)) {
-    showToast('Nur .tex, .txt oder .sty Dateien werden unterstützt.', 'error');
-    return;
-  }
-
-  const reader     = new FileReader();
-  reader.onload    = e => {
-    $('textInput').value = e.target.result;
-    showToast(`„${file.name}" geladen (${(file.size / 1024).toFixed(1)} KB)`, 'success');
-  };
-  reader.onerror   = () => showToast('Datei konnte nicht gelesen werden.', 'error');
-  reader.readAsText(file, 'UTF-8');
-}
 
 /* ═══════════════════════════════════════════════════════════
    CLIPBOARD
@@ -720,56 +650,91 @@ function refreshAfterParse(profileId) {
 
 function handleGenerate() {
   const mode           = $('modeSelect').value;
-  const count          = clamp(parseInt($('wordCount').value) || 20,  1, 200);
-  const minSyl         = clamp(parseInt($('minSyl').value)    ||  2,  1,   8);
-  const maxSyl         = clamp(parseInt($('maxSyl').value)    ||  4, minSyl, 8);
+  const count          = clamp(parseInt($('wordCount').value)  || 20,  1, 100);
+  const minSyl         = clamp(parseInt($('minSyl').value)     ||  2,  1,   8);
+  const maxSyl         = clamp(parseInt($('maxSyl').value)     ||  4, minSyl, 8);
   const debug          = $('debugMode').checked;
   const ignorePosition = $('ignorePosition').checked;
-  const category       = $('categorySelect')?.value ?? 'any';
-  const genOpts        = { ignorePosition };
 
-  // ── Collect selected profiles ────────────────────────────
+  // ── Length mode (Problems 4 & 5): character-based fixed/range ──────────
+  const lengthMode   = $('lengthModeSelect')?.value ?? 'weighted';
+  const fixedCharLen = clamp(parseInt($('fixedLengthInput')?.value) || 8, 2, 30);
+  const minCharLen   = clamp(parseInt($('minCharLen')?.value)       || 4, 2, 30);
+  const maxCharLen   = clamp(Math.max(minCharLen, parseInt($('maxCharLen')?.value) || 10), 2, 30);
+
+  // ── Problem 6+7: multi-letter picker — passed into generator for pre-seeding ──
+  const startLetters = getSelectedStartLetters(); // Set<string> or null
+
+  const genOpts = {
+    ignorePosition,
+    // Always use weighted/random for syllable count; char-length filtered afterwards
+    lengthMode: (lengthMode === 'fixed' || lengthMode === 'range') ? 'weighted' : lengthMode,
+    minLength:  minSyl,
+    maxLength:  maxSyl,
+    // Problem 3 fix: pass startLetters into generator so it can pre-seed the start pool.
+    // The generator will filter data.start to only syllables beginning with these letters,
+    // eliminating wasteful retry loops caused by post-generation letter filtering.
+    startLetters: startLetters ?? undefined,
+  };
+
   const selected = profiles.getSelected();
   if (selected.length === 0) {
-    showToast('Kein Profil ausgewählt. Wähle mindestens ein Profil aus.', 'error');
+    showToast('Kein Profil ausgewählt.', 'error');
     return;
   }
 
-  let words;
+  // For char-length modes we need a larger pool since many generated words won't
+  // match the exact length constraint. Letter filtering is now handled in the generator.
+  const genCount = (lengthMode === 'fixed' || lengthMode === 'range') ? count * 10 : count;
+
+  let rawWords;
 
   if (selected.length === 1) {
     const id = selected[0].id;
     if (!model.hasData(id)) {
-      showToast(`Keine Daten in Profil "${profiles.getName(id)}". Bitte zuerst Daten verarbeiten.`, 'error');
+      showToast(`Keine Daten in Profil "${profiles.getName(id)}". Bitte zuerst Modell laden.`, 'error');
       return;
     }
-    if (category && category !== 'any') {
-      const pool = getCategoryPool(model, id, category);
-      if (!pool.isFallback) {
-        words = gen.generateFromData(pool, mode, count, minSyl, maxSyl, genOpts);
-      } else {
-        words = gen.generateWeighted(id, mode, count, minSyl, maxSyl, { ...genOpts, category });
-        showToast(`Kategorie "${category}" hat zu wenig Daten — globales Modell.`, 'warning', 3000);
-      }
-    } else {
-      // Use weighted generation if v4 data available
-      words = gen.generateWeighted(id, mode, count, minSyl, maxSyl, genOpts);
-    }
+    rawWords = gen.generate(id, mode, genCount, minSyl, maxSyl, genOpts);
   } else {
-    // Merge selected profiles (category not applied for multi-profile).
-    const ids        = selected.map(p => p.id).filter(id => model.hasData(id));
-    if (ids.length === 0) {
-      showToast('Keine der ausgewählten Profile enthält Daten.', 'error');
-      return;
-    }
+    const ids = selected.map(p => p.id).filter(id => model.hasData(id));
+    if (ids.length === 0) { showToast('Keine der ausgewählten Profile enthält Daten.', 'error'); return; }
     const mergedData = model.mergeLanguagePools(ids);
-    words = gen.generateFromData(mergedData, mode, count, minSyl, maxSyl, genOpts);
+    rawWords = gen.generateFromData(mergedData, mode, genCount, minSyl, maxSyl, genOpts);
   }
 
-  if (!words || words.length === 0) {
-    showToast('Keine Wörter generiert. Prüfe Min-/Max-Elemente und die geladenen Daten.', 'warning');
+  if (!rawWords || rawWords.length === 0) {
+    const letHint = startLetters?.size > 0
+      ? ` Keine Startelemente für ${[...startLetters].sort().join('/')} im Modell.` : '';
+    showToast(`Keine Wörter generiert. Prüfe Einstellungen und geladene Daten.${letHint}`, 'warning');
     return;
   }
+
+  // ── Char-length post-filter (Problems 4 & 5) ──────────────────────────────
+  let words = rawWords;
+  if (lengthMode === 'fixed') {
+    words = words.filter(w => w.word.length === fixedCharLen);
+  } else if (lengthMode === 'range') {
+    words = words.filter(w => w.word.length >= minCharLen && w.word.length <= maxCharLen);
+  }
+
+  // Deduplicate (safety net; generator already deduplicates, but char-length filter
+  // may have changed the effective pool)
+  const seenWords = new Set();
+  words = words.filter(w => { if (seenWords.has(w.word)) return false; seenWords.add(w.word); return true; });
+
+  // Cap to requested count
+  words = words.slice(0, count);
+
+  if (words.length === 0) {
+    const hint = lengthMode === 'fixed' ? ` (Zeichenanzahl ${fixedCharLen})`
+               : lengthMode === 'range' ? ` (${minCharLen}–${maxCharLen} Zeichen)` : '';
+    showToast(`Keine Wörter nach Filter${hint} gefunden. Einstellungen anpassen.`, 'warning');
+    return;
+  }
+
+  // ── Problem 8: alphabetical sort (locale-aware, stable) ─────────────────
+  words = [...words].sort((a, b) => a.word.localeCompare(b.word, 'de', { sensitivity: 'base' }));
 
   renderWordList($('wordOutput'), words, debug);
   $('outputCount').textContent = `${words.length} Wörter`;
@@ -780,12 +745,11 @@ function handleGenerate() {
   void $('wordOutput').offsetWidth;
   $('wordOutput').classList.add('word-output--animate');
 
-  const profLabel = selected.length === 1
-    ? `"${profiles.getName(selected[0].id)}"`
-    : `${selected.length} Profile`;
-  const catLabel  = (category && category !== 'any') ? `, ${category}` : '';
-  const posLabel  = ignorePosition ? ', positionsfrei' : '';
-  showToast(`${words.length} Wörter generiert (${profLabel}${catLabel}${posLabel}).`, 'success', 2000);
+  const profLabel   = selected.length === 1 ? `"${profiles.getName(selected[0].id)}"` : `${selected.length} Profile`;
+  const letterLabel = startLetters?.size > 0 ? `, beginnt mit ${[...startLetters].sort().join('/')}` : '';
+  const lenLabel    = lengthMode === 'fixed' ? `, ${fixedCharLen} Zeichen`
+                    : lengthMode === 'range'  ? `, ${minCharLen}–${maxCharLen} Zeichen` : '';
+  showToast(`${words.length} Wörter generiert (${profLabel}${lenLabel}${letterLabel}).`, 'success', 2000);
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -853,13 +817,11 @@ async function handleBuildModel() {
         type:    'build',
         texText: fileSlots.tex.text,
         dicText: fileSlots.dic.text,
-        affText: fileSlots.aff?.text ?? null,
         opts: {
           language:  'custom',
           label:     dicName,
           texName:   fileSlots.tex.name,
           dicName:   fileSlots.dic.name,
-          affName:   fileSlots.aff?.name ?? null,
           chunkSize: 500,
         },
       });
@@ -884,8 +846,7 @@ async function handleBuildModel() {
       language:   result._meta?.language ?? 'custom',
       label:      result._meta?.label    ?? dicName,
       version:    result._meta?.version  ?? '4.0.0',
-      categories: Object.keys(result.categories ?? {}),
-      flags:      Object.keys(result.flags ?? {}),
+      categories: [], flags: [],
       stats:      model.getStats(profileId),
     });
 
@@ -898,14 +859,13 @@ async function handleBuildModel() {
     $('generateBtn').disabled = false;
 
     // Populate dynamic category and flag selects
-    syncCategorySelect(Object.keys(result.categories ?? {}));
-    syncFlagSelect(result.flags ?? {});
+    refreshAnalysisPanels(profileId, result);
+    populateStartLetters(result.positions);
 
     const s = model.getStats(profileId);
     setStatus(statusEl,
       `✓ Modell gebaut — ${s.uniqueAll.toLocaleString()} Silben · ` +
       `${s.uniqueStart.toLocaleString()} Start · ${s.uniqueEnd.toLocaleString()} End ` +
-      (Object.keys(result.categories ?? {}).length ? `· Kategorien: ${Object.keys(result.categories).join(', ')}` : ''),
       'success'
     );
     showToast(`Modell „${dicName}" gebaut.`, 'success');
@@ -939,28 +899,82 @@ function updateBuildProgress({ step, stepLabel, word, total, pct }) {
   }
 }
 
+
 /**
- * Populates the flag <select> dynamically from the model's flag inventory.
- * @param {object} flags  - model.flags  { flag: { count, semanticGuess, broadCategory, adds } }
+ * Renders analysis panels for a loaded model.
  */
-function syncFlagSelect(flags) {
-  const sel = $('flagSelect');
-  if (!sel) return;
-
-  sel.innerHTML = '<option value="any">Alle Flags</option>';
-  const sorted = Object.entries(flags)
-    .sort((a, b) => b[1].count - a[1].count)
-    .slice(0, 40);  // cap at 40 flags in the UI
-
-  for (const [flag, info] of sorted) {
-    const opt   = document.createElement('option');
-    opt.value   = flag;
-    const hint  = info.semanticGuess ? ` (${info.semanticGuess})` : '';
-    opt.textContent = `${flag}${hint}  ×${info.count.toLocaleString()}`;
-    sel.appendChild(opt);
-  }
+function refreshAnalysisPanels(profileId, modelData) {
+  const container = $('analysisPanels');
+  if (!container || !modelData) return;
+  renderAnalysisPanels(container, modelData, profiles.getName(profileId));
+  $('analysisSection')?.classList.remove('hidden');
 }
 
+/**
+ * Populates the starting-letter picker (Problem 6 — checkboxes like Namensgenerator).
+ * Builds buttons for each letter found in the model's start pool.
+ * Problem 7: the picker also powers a pre-indexed lookup so the filter happens
+ * at post-generation stage with a direct Set.has() check — O(1) per word.
+ */
+function populateStartLetters(positions) {
+  const picker = $('startLetterPicker');
+  if (!picker) return;
+
+  const letters = extractPrefixLetters(positions);
+
+  // Rebuild picker: keep "Alle" button first, add one button per letter
+  picker.innerHTML = '';
+
+  const allBtn = document.createElement('button');
+  allBtn.type = 'button';
+  allBtn.className = 'letter-btn letter-btn--all is-active';
+  allBtn.dataset.letter = '*';
+  allBtn.title = 'Alle Buchstaben (kein Filter)';
+  allBtn.textContent = 'Alle';
+  picker.appendChild(allBtn);
+
+  for (const l of letters) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'letter-btn';
+    btn.dataset.letter = l;
+    btn.title = `Nur Wörter mit ${l}`;
+    btn.textContent = l;
+    picker.appendChild(btn);
+  }
+
+  // Click handler: toggle individual letters; "Alle" deactivates all specific ones
+  picker.addEventListener('click', e => {
+    const btn = e.target.closest('.letter-btn');
+    if (!btn) return;
+
+    if (btn.dataset.letter === '*') {
+      // Activate "Alle", deactivate all specific letters
+      picker.querySelectorAll('.letter-btn').forEach(b => b.classList.remove('is-active'));
+      btn.classList.add('is-active');
+    } else {
+      // Toggle this letter, ensure "Alle" is deactivated
+      picker.querySelector('[data-letter="*"]')?.classList.remove('is-active');
+      btn.classList.toggle('is-active');
+      // If no specific letter is active, reactivate "Alle"
+      const anyActive = [...picker.querySelectorAll('.letter-btn:not([data-letter="*"])')].some(b => b.classList.contains('is-active'));
+      if (!anyActive) picker.querySelector('[data-letter="*"]')?.classList.add('is-active');
+    }
+  }, { capture: false });
+}
+
+/**
+ * Returns the set of selected start letters, or null when "Alle" is active.
+ * @returns {Set<string>|null}
+ */
+function getSelectedStartLetters() {
+  const picker = $('startLetterPicker');
+  if (!picker) return null;
+  const allActive = picker.querySelector('[data-letter="*"]')?.classList.contains('is-active');
+  if (allActive) return null;
+  const active = [...picker.querySelectorAll('.letter-btn.is-active')].map(b => b.dataset.letter);
+  return active.length > 0 ? new Set(active) : null;
+}
 
 /** Called when user drops / selects a .json file via the JSON-import input. */
 async function handleJsonFileImport(file) {
@@ -973,7 +987,10 @@ async function handleJsonFileImport(file) {
     const existing = profiles.findByName(baseName);
     const pid      = existing ?? profiles.create(baseName);
 
-    const result = await loadModelFromFile(file, pid, model);
+    // Read JSON manually for analysis refresh
+    const text     = await readFileText(file);
+    const jsonData = JSON.parse(text);
+    const result   = importModelData(jsonData, pid, model);
     library.register(result);
 
     const sel = $('profileSelect');
@@ -983,14 +1000,14 @@ async function handleJsonFileImport(file) {
     $('emptyState')?.classList.add('hidden');
     $('generateBtn').disabled = false;
 
-    syncCategorySelect(result.categories ?? []);
-    if (result.flags) syncFlagSelect(result.flags);
+    // Refresh analysis panels + start-letter picker
+    refreshAnalysisPanels(pid, jsonData);
+    populateStartLetters(jsonData.positions);
 
     const s = result.stats;
     setStatus(statusEl,
       `✓ ${result.label || baseName} (v${result.version}) — ` +
-      `${s.uniqueAll.toLocaleString()} Silben` +
-      (result.categories?.length ? ` · ${result.categories.join(', ')}` : ''),
+      `${s.uniqueAll.toLocaleString()} Silben`,
       'success'
     );
     showToast(`JSON importiert: ${result.label || baseName}`, 'success');
@@ -1000,35 +1017,6 @@ async function handleJsonFileImport(file) {
     showToast('JSON konnte nicht importiert werden.', 'error');
     console.error('[Wortgenerator] json import failed:', err);
   }
-}
-
-/**
- * Synchronises the category <select> from loaded model categories.
- * @param {string[]} categories
- */
-function syncCategorySelect(categories) {
-  const sel = $('categorySelect');
-  if (!sel) return;
-  const allCats = new Set(['any']);
-  for (const entry of library.getAll()) {
-    for (const c of (entry.categories ?? [])) allCats.add(c);
-  }
-  for (const c of categories) allCats.add(c);
-  const prev = sel.value;
-  sel.innerHTML = '';
-  const LABELS = {
-    any: 'Alle Kategorien',
-    NOUN: 'Nomen', VERB: 'Verben', ADJECTIVE: 'Adjektive',
-    PREFIXED: 'Präfixwörter', DERIVED: 'Ableitungen',
-    COMPOUND: 'Komposita', UNKNOWN: 'Unklassifiziert',
-  };
-  for (const cat of allCats) {
-    const opt = document.createElement('option');
-    opt.value       = cat;
-    opt.textContent = LABELS[cat] ?? cat;
-    sel.appendChild(opt);
-  }
-  if ([...allCats].includes(prev)) sel.value = prev;
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -1045,37 +1033,30 @@ function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 function init() {
   initToast($('toastContainer'));
   setupTheme();
-  setupFileInput();
 
-  // ── v4 file-slot uploads ──────────────────────────────────
-  for (const slot of ['tex', 'dic', 'aff']) {
+  // ── v4 file-slot uploads (.tex + .dic only) ───────────────
+  for (const slot of ['tex', 'dic']) {
     const input    = $(`upload-${slot}`);
     const dropZone = $(`dropzone-${slot}`);
-
     if (input) {
       input.addEventListener('change', async () => {
         const file = input.files?.[0];
         if (file) { await setFileSlot(slot, file); input.value = ''; }
       });
     }
-
     if (dropZone) {
       dropZone.addEventListener('dragover',  e => { e.preventDefault(); dropZone.classList.add('drag-over'); });
       dropZone.addEventListener('dragleave', ()  => dropZone.classList.remove('drag-over'));
       dropZone.addEventListener('drop', async e => {
-        e.preventDefault();
-        dropZone.classList.remove('drag-over');
+        e.preventDefault(); dropZone.classList.remove('drag-over');
         const file = e.dataTransfer?.files?.[0];
-        if (file) { await setFileSlot(slot, file); }
+        if (file) await setFileSlot(slot, file);
       });
-      // Click on drop zone triggers file input
       dropZone.addEventListener('click', () => input?.click());
     }
   }
 
-  // Build model button
-  const buildBtn = $('buildModelBtn');
-  if (buildBtn) buildBtn.addEventListener('click', handleBuildModel);
+  $('buildModelBtn')?.addEventListener('click', handleBuildModel);
 
   // ── JSON model import ─────────────────────────────────────
   const jsonInput = $('jsonFileInput');
@@ -1087,28 +1068,31 @@ function init() {
   }
   const jsonDropZone = $('jsonDropZone');
   if (jsonDropZone) {
-    jsonDropZone.addEventListener('dragover', e => { e.preventDefault(); jsonDropZone.classList.add('drag-over'); });
+    jsonDropZone.addEventListener('dragover',  e => { e.preventDefault(); jsonDropZone.classList.add('drag-over'); });
     jsonDropZone.addEventListener('dragleave', ()  => jsonDropZone.classList.remove('drag-over'));
     jsonDropZone.addEventListener('drop', async e => {
-      e.preventDefault();
-      jsonDropZone.classList.remove('drag-over');
+      e.preventDefault(); jsonDropZone.classList.remove('drag-over');
       const file = e.dataTransfer?.files?.[0];
       if (file?.name.endsWith('.json')) await handleJsonFileImport(file);
       else showToast('Nur .json-Dateien werden unterstützt.', 'error');
     });
   }
 
+  // ── Length-mode: show/hide fixedLength and range inputs ──────────
+  $('lengthModeSelect')?.addEventListener('change', function () {
+    const fixedWrap = $('fixedLengthWrap');
+    const rangeWrap = $('rangeLengthWrap');
+    if (fixedWrap) fixedWrap.style.display = this.value === 'fixed' ? '' : 'none';
+    if (rangeWrap) rangeWrap.style.display = this.value === 'range' ? '' : 'none';
+  });
+
   // ── Existing handlers ─────────────────────────────────────
   $('clipboardBtn')?.addEventListener('click', handleClipboard);
   $('parseBtn')    ?.addEventListener('click', handleParse);
   $('generateBtn') ?.addEventListener('click', handleGenerate);
   $('copyAllBtn')  ?.addEventListener('click', handleCopyAll);
+  $('textInput')   ?.addEventListener('keydown', e => { if (e.ctrlKey && e.key === 'Enter') handleParse(); });
 
-  $('textInput')?.addEventListener('keydown', e => {
-    if (e.ctrlKey && e.key === 'Enter') handleParse();
-  });
-
-  // Initialise build button state
   updateBuildButton();
 }
 

@@ -1768,3 +1768,261 @@ textarea.form-input {
   margin: 0;
   font-variant-numeric: tabular-nums;
 }
+
+/* ═══════════════════════════════════════════════════════════════
+   PROBLEM 3: MODELLANALYSE — Bootstrap Override + Warm Design System
+   Matches style of Dateneingabe panel. Width capped to single-panel width.
+   ═══════════════════════════════════════════════════════════════ */
+
+/* Constrain analysis to single panel width (same as one half of app-grid) */
+.analysis-panel {
+  max-width: calc((1160px - var(--space-6) * 2 - var(--space-6)) / 2);
+  /* Fallback for older browsers */
+  max-width: 560px;
+}
+
+/* Bootstrap card overrides — warm design system */
+.analysis-card.card {
+  background: var(--bg-surface) !important;
+  border: var(--border-whisper) !important;
+  border-radius: var(--radius-md) !important;
+  box-shadow: var(--shadow-card) !important;
+  overflow: hidden;
+  margin-bottom: 0.75rem;
+}
+
+.analysis-card .card-header {
+  background: var(--bg-warm) !important;
+  border-bottom: var(--border-whisper) !important;
+  padding: 0.5rem 0.875rem;
+  cursor: pointer;
+}
+
+.analysis-card .card-header:hover {
+  background: color-mix(in srgb, var(--bg-warm) 85%, var(--color-accent) 15%) !important;
+}
+
+.analysis-card .card-header .small.text-uppercase.fw-semibold,
+.analysis-card .card-header span {
+  font-size: 0.6875rem !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.5px !important;
+  color: var(--text-muted) !important;
+  font-family: var(--font-sans) !important;
+}
+
+.analysis-card .card-body {
+  padding: 0;
+  background: var(--bg-surface) !important;
+}
+
+.analysis-card .analysis-card__chevron {
+  color: var(--text-muted) !important;
+}
+
+/* Bootstrap table overrides */
+.analysis-table {
+  color: var(--text-primary) !important;
+  border-color: var(--border-color) !important;
+  margin-bottom: 0 !important;
+}
+
+.analysis-table thead th,
+.analysis-table .table-dark th {
+  font-size: 0.6875rem !important;
+  font-weight: 600 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.5px !important;
+  color: var(--text-muted) !important;
+  background: var(--bg-warm) !important;
+  border-color: var(--border-color) !important;
+  padding: 0.45rem 0.7rem !important;
+  white-space: nowrap;
+}
+
+.analysis-table tbody td {
+  padding: 0.35rem 0.7rem !important;
+  border-color: var(--border-color) !important;
+  vertical-align: middle !important;
+  color: var(--text-primary) !important;
+  background: transparent !important;
+}
+
+.analysis-table tbody tr:hover td {
+  background: rgba(0, 0, 0, 0.025) !important;
+}
+
+[data-theme="dark"] .analysis-table tbody tr:hover td {
+  background: rgba(255, 255, 255, 0.03) !important;
+}
+
+.table-responsive {
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+  overflow-x: auto;
+}
+
+/* Bootstrap button overrides in analysis panels */
+.analysis-card .btn,
+.analysis-panel .btn {
+  font-family: var(--font-sans);
+  font-size: 0.75rem;
+  font-weight: 500;
+  border-radius: var(--radius-micro);
+  padding: 4px 10px;
+  line-height: 1.5;
+  transition: all var(--dur-base) var(--ease);
+}
+
+.analysis-card .btn-outline-secondary {
+  color: var(--text-secondary) !important;
+  border-color: var(--border-color) !important;
+  background: transparent !important;
+}
+.analysis-card .btn-outline-secondary:hover {
+  color: var(--text-primary) !important;
+  background: var(--bg-warm) !important;
+  border-color: var(--text-muted) !important;
+}
+
+.analysis-card .btn-outline-primary {
+  color: var(--color-accent) !important;
+  border-color: var(--color-accent) !important;
+  background: transparent !important;
+}
+.analysis-card .btn-outline-primary:hover {
+  background: var(--color-accent) !important;
+  color: #fff !important;
+}
+
+.analysis-card .btn-outline-success {
+  color: #22a85a !important;
+  border-color: #22a85a !important;
+  background: transparent !important;
+}
+.analysis-card .btn-outline-success:hover {
+  background: #22a85a !important;
+  color: #fff !important;
+}
+
+.analysis-card .btn-success {
+  background: #22a85a !important;
+  border-color: #22a85a !important;
+  color: #fff !important;
+}
+
+/* Bootstrap form-control override in analysis panels */
+.analysis-card .form-control,
+.analysis-panel .form-control {
+  font-family: var(--font-sans) !important;
+  background: var(--bg-warm) !important;
+  border: 1px solid var(--border-color) !important;
+  border-radius: var(--radius-micro) !important;
+  color: var(--text-primary) !important;
+  font-size: 0.8rem !important;
+  transition: border-color var(--dur-base) var(--ease);
+}
+.analysis-card .form-control:focus,
+.analysis-panel .form-control:focus {
+  border-color: var(--color-accent) !important;
+  box-shadow: 0 0 0 2px rgba(0, 117, 222, 0.15) !important;
+  outline: none !important;
+  background: var(--bg-warm) !important;
+  color: var(--text-primary) !important;
+}
+
+/* JSON viewer pre block */
+.analysis-card pre,
+.analysis-panel pre {
+  font-family: var(--font-mono) !important;
+  font-size: 0.72rem !important;
+  background: var(--bg-warm) !important;
+  color: var(--text-secondary) !important;
+  border-radius: 0 0 var(--radius-md) var(--radius-md);
+  max-height: 420px;
+  overflow: auto;
+  line-height: 1.6;
+  margin: 0 !important;
+}
+
+code {
+  font-family: var(--font-mono);
+  font-size: 0.8em;
+  color: var(--color-accent);
+  background: rgba(0, 117, 222, 0.08);
+  padding: 1px 5px;
+  border-radius: 3px;
+}
+
+/* Bootstrap utility overrides scoped to analysis area */
+.analysis-panel .d-flex { display: flex !important; }
+.analysis-panel .flex-wrap { flex-wrap: wrap !important; }
+.analysis-panel .align-items-center { align-items: center !important; }
+.analysis-panel .justify-content-between { justify-content: space-between !important; }
+.analysis-panel .gap-2 { gap: 0.5rem !important; }
+.analysis-panel .mb-2 { margin-bottom: 0.5rem !important; }
+.analysis-panel .mb-3 { margin-bottom: 0.75rem !important; }
+.analysis-panel .mb-0 { margin-bottom: 0 !important; }
+.analysis-panel .p-3 { padding: 0.75rem !important; }
+.analysis-panel .p-0 { padding: 0 !important; }
+.analysis-panel .pb-0 { padding-bottom: 0 !important; }
+.analysis-panel .py-2 { padding-top: 0.5rem !important; padding-bottom: 0.5rem !important; }
+.analysis-panel .ms-auto { margin-left: auto !important; }
+.analysis-panel .me-1 { margin-right: 0.25rem !important; }
+.analysis-panel .small { font-size: 0.875em !important; }
+.analysis-panel .text-muted { color: var(--text-muted) !important; }
+.analysis-panel .text-uppercase { text-transform: uppercase !important; }
+.analysis-panel .fw-semibold { font-weight: 600 !important; }
+
+/* ═══════════════════════════════════════════════════════════════
+   PROBLEM 6: LETTER PICKER (wie Namensgenerator)
+   ═══════════════════════════════════════════════════════════════ */
+.letter-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.letter-btn {
+  width: 28px;
+  height: 28px;
+  border: var(--border-whisper);
+  border-radius: var(--radius-micro);
+  background: var(--bg-warm);
+  font-family: var(--font-mono);
+  font-size: var(--text-badge, 11px);
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition:
+    background var(--dur-fast, 80ms) var(--ease),
+    border-color var(--dur-fast, 80ms) var(--ease),
+    color var(--dur-fast, 80ms) var(--ease);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  user-select: none;
+  line-height: 1;
+}
+
+.letter-btn:hover {
+  border-color: rgba(0, 117, 222, 0.4);
+  background: var(--badge-bg, rgba(0, 117, 222, 0.08));
+  color: var(--color-accent);
+}
+
+.letter-btn.is-active {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.letter-btn--all {
+  width: auto;
+  padding: 0 8px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
